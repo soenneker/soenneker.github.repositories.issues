@@ -32,33 +32,28 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
     {
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
-        var allIssues = new List<Issue>();
+        List<Issue>? allIssues = null;
+        var endpoint = client.Repos[owner][name].Issues;
         var page = 1;
-        List<Issue> issues;
-
-        do
+        while (true)
         {
-                                                            List<Issue>? response = await client.Repos[owner][name]
-                                                .Issues.GetAsync(config =>
-                                                {
-                                                    config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
-                                                    config.QueryParameters.PerPage = 100;
-                                                    config.QueryParameters.Page = page;
-                                                }, cancellationToken)
-                                                .NoSync();
-
-            issues = response ?? [];
-
-            foreach (Issue issue in issues)
+            List<Issue>? issues = await endpoint.GetAsync(config =>
             {
-                if (ShouldInclude(issue, includeDependencyIssues))
-                    allIssues.Add(issue);
-            }
+                config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
+                config.QueryParameters.PerPage = 100;
+                config.QueryParameters.Page = page;
+            }, cancellationToken).NoSync();
+            if (issues is not { Count: > 0 }) break;
 
+            issues.RemoveAll(issue => !ShouldInclude(issue, includeDependencyIssues));
+            if (allIssues == null) allIssues = issues;
+            else allIssues.AddRange(issues);
+
+            if (cancellationToken.IsCancellationRequested) break;
             page++;
-        } while (issues.Count > 0 && !cancellationToken.IsCancellationRequested);
+        }
 
-        return allIssues;
+        return allIssues ?? [];
     }
 
     public async ValueTask<List<Issue>?> GetAllForOwner(string owner, bool includeDependencyIssues = true, DateTime? startAt = null, DateTime? endAt = null,
@@ -81,8 +76,8 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
             if (issues.Count == 0)
                 continue;
 
-            result ??= [];
-            result.AddRange(issues);
+            if (result == null) result = issues;
+            else result.AddRange(issues);
         }
 
         return result;
@@ -95,10 +90,10 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
         var page = 1;
         List<Issue> issues;
 
+        var endpoint = client.Repos[owner][name].Issues;
         do
         {
-            List<Issue>? response = await client.Repos[owner][name]
-                .Issues.GetAsync(config =>
+            List<Issue>? response = await endpoint.GetAsync(config =>
                 {
                     config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
                     config.QueryParameters.PerPage = 100;
@@ -138,10 +133,10 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
             var page = 1;
             List<Issue> issues;
 
+            var endpoint = client.Repos[owner][repo.Name].Issues;
             do
             {
-                List<Issue>? response = await client.Repos[owner][repo.Name]
-                    .Issues.GetAsync(config =>
+                List<Issue>? response = await endpoint.GetAsync(config =>
                     {
                         config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
                         config.QueryParameters.PerPage = 100;
