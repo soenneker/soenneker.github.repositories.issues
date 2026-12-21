@@ -1,8 +1,10 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.GitHub.ClientUtil.Abstract;
 using Soenneker.GitHub.OpenApiClient;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Issues;
 using Soenneker.GitHub.OpenApiClient.Models;
 using Soenneker.GitHub.Repositories.Abstract;
 using Soenneker.GitHub.Repositories.Issues.Abstract;
@@ -16,6 +18,7 @@ namespace Soenneker.GitHub.Repositories.Issues;
 /// <inheritdoc cref="IGitHubRepositoriesIssuesUtil" />
 public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
 {
+    private const int _pageSize = 100;
     private readonly ILogger<GitHubRepositoriesIssuesUtil> _logger;
     private readonly IGitHubOpenApiClientUtil _gitHubClientUtil;
     private readonly IGitHubRepositoriesUtil _gitHubRepositoriesUtil;
@@ -32,28 +35,41 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
     {
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
-        List<Issue>? allIssues = null;
-        var endpoint = client.Repos[owner][name].Issues;
+        return await ReadIssues(client.Repos[owner][name].Issues, includeDependencyIssues, null, cancellationToken).NoSync() ?? [];
+    }
+
+    private static async ValueTask<List<Issue>?> ReadIssues(IssuesRequestBuilder endpoint, bool includeDependencyIssues, List<Issue>? allIssues,
+        CancellationToken cancellationToken)
+    {
         var page = 1;
+        Action<RequestConfiguration<IssuesRequestBuilder.IssuesRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
+            config.QueryParameters.PerPage = _pageSize;
+            config.QueryParameters.Page = page;
+        };
+
         while (true)
         {
-            List<Issue>? issues = await endpoint.GetAsync(config =>
-            {
-                config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
-                config.QueryParameters.PerPage = 100;
-                config.QueryParameters.Page = page;
-            }, cancellationToken).NoSync();
+            List<Issue>? issues = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
             if (issues is not { Count: > 0 }) break;
 
-            issues.RemoveAll(issue => !ShouldInclude(issue, includeDependencyIssues));
-            if (allIssues == null) allIssues = issues;
-            else allIssues.AddRange(issues);
+            // Pull requests and dependency issues still count toward the API page size.
+            int pageCount = issues.Count;
+            issues.RemoveAll(includeDependencyIssues
+                ? static issue => issue.PullRequest != null
+                : static issue => !ShouldInclude(issue, false));
+            if (issues.Count != 0)
+            {
+                if (allIssues == null) allIssues = issues;
+                else allIssues.AddRange(issues);
+            }
 
-            if (cancellationToken.IsCancellationRequested) break;
+            if (pageCount < _pageSize || cancellationToken.IsCancellationRequested) break;
             page++;
         }
 
-        return allIssues ?? [];
+        return allIssues;
     }
 
     public async ValueTask<List<Issue>?> GetAllForOwner(string owner, bool includeDependencyIssues = true, DateTime? startAt = null, DateTime? endAt = null,
@@ -64,6 +80,8 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
         if (repositories.Count == 0)
             return null;
 
+        GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
+        var ownerRepos = client.Repos[owner];
         List<Issue>? result = null;
 
         foreach (MinimalRepository repo in repositories)
@@ -71,13 +89,7 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
             if (repo.Name is not { Length: > 0 } repoName)
                 continue;
 
-            List<Issue> issues = await GetAll(owner, repoName, includeDependencyIssues, cancellationToken).NoSync();
-
-            if (issues.Count == 0)
-                continue;
-
-            if (result == null) result = issues;
-            else result.AddRange(issues);
+            result = await ReadIssues(ownerRepos[repoName].Issues, includeDependencyIssues, result, cancellationToken).NoSync();
         }
 
         return result;
@@ -87,32 +99,36 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
     {
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
+        await LogIssues(client.Repos[owner][name].Issues, name, includeDependencyIssues, cancellationToken).NoSync();
+    }
+
+    private async ValueTask LogIssues(IssuesRequestBuilder endpoint, string name, bool includeDependencyIssues, CancellationToken cancellationToken)
+    {
         var page = 1;
-        List<Issue> issues;
-
-        var endpoint = client.Repos[owner][name].Issues;
-        do
+        Action<RequestConfiguration<IssuesRequestBuilder.IssuesRequestBuilderGetQueryParameters>> configurePage = config =>
         {
-            List<Issue>? response = await endpoint.GetAsync(config =>
-                {
-                    config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
-                    config.QueryParameters.PerPage = 100;
-                    config.QueryParameters.Page = page;
-                }, cancellationToken)
-                .NoSync();
+            config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
+            config.QueryParameters.PerPage = _pageSize;
+            config.QueryParameters.Page = page;
+        };
 
-            issues = response ?? [];
+        while (true)
+        {
+            List<Issue>? issues = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
+            if (issues is not { Count: > 0 })
+                return;
 
             foreach (Issue issue in issues)
             {
                 if (ShouldInclude(issue, includeDependencyIssues))
-                {
-                    _logger.LogInformation("{repo}: title: {title}, updated at: {opened}", name, issue.Title, issue.UpdatedAt);
-                }
+                    GitHubRepositoriesIssuesLog.Issue(_logger, name, issue.Title, issue.UpdatedAt, null);
             }
 
+            if (issues.Count < _pageSize || cancellationToken.IsCancellationRequested)
+                return;
+
             page++;
-        } while (issues.Count > 0 && !cancellationToken.IsCancellationRequested);
+        }
     }
 
     public async ValueTask LogAllForOwner(string owner, bool includeDependencyIssues = true, DateTime? startAt = null, DateTime? endAt = null,
@@ -125,37 +141,11 @@ public sealed class GitHubRepositoriesIssuesUtil : IGitHubRepositoriesIssuesUtil
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
+        var ownerRepos = client.Repos[owner];
         foreach (MinimalRepository repo in repositories)
         {
-            if (string.IsNullOrEmpty(repo.Name))
-                continue;
-
-            var page = 1;
-            List<Issue> issues;
-
-            var endpoint = client.Repos[owner][repo.Name].Issues;
-            do
-            {
-                List<Issue>? response = await endpoint.GetAsync(config =>
-                    {
-                        config.QueryParameters.State = IssuesListForRepoStateParameter.Open;
-                        config.QueryParameters.PerPage = 100;
-                        config.QueryParameters.Page = page;
-                    }, cancellationToken)
-                    .NoSync();
-
-                issues = response ?? [];
-
-                foreach (Issue issue in issues)
-                {
-                    if (ShouldInclude(issue, includeDependencyIssues))
-                    {
-                        _logger.LogInformation("{repo}: title: {title}, updated at: {opened}", repo.Name, issue.Title, issue.UpdatedAt);
-                    }
-                }
-
-                page++;
-            } while (issues.Count > 0 && !cancellationToken.IsCancellationRequested);
+            if (repo.Name is { Length: > 0 } name)
+                await LogIssues(ownerRepos[name].Issues, name, includeDependencyIssues, cancellationToken).NoSync();
         }
     }
 
